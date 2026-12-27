@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-"""gfx942 a8w4 (MXFP8 A x MXFP4 W) SiTUv2 MoE.
+"""gfx942 a8w4 MoE.
+
+Pass ``--mxfp4 -t 1 16 1024`` for the BF16 routed path with per-token
+FP8 and clamped SwiGLU. Both the atomic and fixed-order reductions are
+checked and timed. Use ``--dim 512,512 --experts 8`` for a small test.
+
+The default benchmark covers SiTUv2 with MXFP8 A x MXFP4 W.
 
 On every gfx942 (MI300X CI runners included) the stage-1 kernel is checked alone against
 torch, in a few seconds. On MI325X, where the path is enabled, it is also run through the
@@ -36,6 +42,7 @@ from aiter.fused_moe import (
     torch_moe_stage2,
 )
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.flydsl import flydsl_mxfp4_moe, prepare_mxfp4_moe
 from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a8w4_gemm1_gfx942
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.flydsl.moe_kernels import (
@@ -51,7 +58,11 @@ from aiter.ops.shuffle import (
     shuffle_weight_a16w4,
 )
 from aiter.test_common import benchmark, checkAllclose, run_perftest
-from aiter.utility.fp4_utils import gfx942_mxfp8_block_exponent
+from aiter.utility.fp4_utils import (
+    e8m0_to_f32,
+    gfx942_mxfp8_block_exponent,
+    mxfp4_to_f32,
+)
 
 torch.set_default_device("cuda")
 
@@ -514,10 +525,505 @@ def test_stage1_dispatch_by_name():
     aiter.logger.info("non-_g942 fp8 x fp4 stage-1 name %s refused on gfx942", name)
 
 
+def _routed_fp8_reference(x, ids, weights, w13, s13, w2, s2):
+    """Decode the input bytes independently, including both signed zeros."""
+
+    def quantize(t):
+        f = t.float()
+        scale = f.abs().amax(-1, keepdim=True) * (1.0 / 240)
+        inv = torch.where(scale > 0, scale, 1.0).reciprocal()
+        codes = (f * inv).clamp(-240, 240).to(torch.float8_e4m3fnuz)
+        return codes.double() * scale
+
+    def decode(w, s):
+        return (mxfp4_to_f32(w) * e8m0_to_f32(s).repeat_interleave(32, -1)).double()
+
+    a = quantize(x)
+    out = torch.zeros_like(x, dtype=torch.float64)
+    # Negative entries denote remote slots of a sharded reference.
+    for e in ids[ids >= 0].unique().tolist():
+        tokens, slots = torch.where(ids == e)
+        gate, up = (a[tokens] @ decode(w13[e], s13[e]).T).chunk(2, -1)
+        z = torch.nn.functional.silu(gate.clamp_max(10)) * up.clamp(-10, 10)
+        y = quantize(z.bfloat16()) @ decode(w2[e], s2[e]).T
+        out[tokens] += y * weights[tokens, slots, None]
+    return out.float()
+
+
+def _check_routed_fp8(out, ref):
+    """Check the whole result and each token after BF16 weighted summation."""
+    assert out.dtype == dtypes.bf16 and out.shape == ref.shape
+    y = out.float()
+    err = checkAllclose(ref, y, rtol=0.02, atol=ref.abs().max().item() * 0.015)
+    assert err == 0, err
+    diff = y - ref
+    assert diff.norm() <= 0.015 * ref.norm()
+    assert (diff.norm(dim=1) <= 0.04 * ref.norm(dim=1)).all()
+    return err
+
+
+def test_mxfp4_exponent_range():
+    if get_gfx_runtime() != "gfx942":
+        return
+    # Contiguous byte slices need not be aligned for a 128-bit load.
+    w = torch.arange(256, device="cuda", dtype=torch.uint8).repeat(2, 512, 1)
+    w = torch.nn.functional.pad(w.flatten(), (1, 0))[1:].view_as(w)
+    assert w.is_contiguous() and w.data_ptr() % 16
+    s = torch.full((2, 512, 16), 121, device="cuda", dtype=torch.uint8)
+    w13, s13 = w.repeat(1, 2, 1), s.repeat(1, 2, 1)
+    for span in (0, 6, 7, 11, 12, 13, 14):
+        s[..., 0] = 121 - span
+        p = prepare_mxfp4_moe(w13, s13, w, s)
+        # Undo N16 K128, check that nibble 8 alone becomes 0.
+        inv = p.w2.weight.view(-1, 4, 4, 16, 16).permute(0, 3, 1, 2, 4).reshape_as(w)
+        lo, hi = w & 15, w >> 4
+        assert torch.equal(inv & 15, torch.where(lo == 8, 0, lo))
+        assert torch.equal(inv >> 4, torch.where(hi == 8, 0, hi))
+        packed = p.w2.base.transpose(2, 3).reshape(2, 512, 8)
+        nibbles = torch.stack((packed & 15, packed >> 4), -1).reshape_as(s)
+        assert torch.equal(nibbles + p.w2.ref[..., None] - 9, s)
+        assert p.w2.subnormals == (span > 11) and not p.w13.subnormals
+    for highest in range(7):
+        s.fill_(highest)
+        s[..., 0] = 0
+        p = prepare_mxfp4_moe(w13, s13, w, s)
+        assert (p.w2.ref == 1).all() and not p.w2.subnormals
+        packed = p.w2.base.transpose(2, 3).reshape(2, 512, 8)
+        assert torch.equal(packed[..., 0] & 15, torch.full_like(packed[..., 0], 8))
+        assert torch.equal(
+            packed[..., 0] >> 4, torch.full_like(packed[..., 0], highest + 8)
+        )
+    s.fill_(121)
+    for code in (106, 255):
+        s[1, 0, 0] = code
+        try:
+            prepare_mxfp4_moe(w13, s13, w, s)
+        except ValueError as err:
+            assert "E8M0" in str(err)
+        else:
+            raise AssertionError(f"invalid E8M0 row accepted: {code}")
+
+
+def test_mxfp4_weight_roundtrip():
+    """Read every W2 entry through the FP8 MFMA without a reduction error."""
+    if get_gfx_runtime() != "gfx942":
+        return
+    from aiter.ops.flydsl.kernels.moe_2stage_a16wmix import flydsl_a16w4_gemm2
+
+    n = 512
+    idx = torch.arange(n, dtype=torch.int32)
+    # Rotate both nibbles through all 16 codes in each K32 group.
+    lo = (idx[:, None] + idx[None, : n // 2]) & 15
+    w = (lo | ((15 - lo) << 4)).to(torch.uint8).unsqueeze(0)
+    w13 = w.repeat(1, 2, 1)
+    s13 = torch.full((1, 2 * n, n // 32), 121, dtype=torch.uint8)
+    q = torch.eye(n).to(torch.float8_e4m3fnuz)
+    ones = torch.ones(n)
+    for span in (11, 14):
+        # Cover every exponent distance in both the fast and subnormal paths.
+        d = (idx[:, None] + idx[None, : n // 32]) % (span + 1)
+        s = (121 - d).to(torch.uint8).unsqueeze(0)
+        p = prepare_mxfp4_moe(w13, s13, w, s).w2
+        assert p.subnormals == (span > 11)
+        out = torch.zeros(n, n, dtype=torch.bfloat16)
+        flydsl_a16w4_gemm2(
+            inter_sorted_bf16=q,
+            a_scale=ones,
+            w2_u8=p.weight,
+            w2_scale_u8=p.base,
+            w2_sref=p.ref,
+            fp8_subnormals=p.subnormals,
+            sorted_token_ids=idx,
+            sorted_weights=ones,
+            flat_out=out,
+            M_logical=n,
+            max_sorted=n,
+            tile_n=128,
+            tile_k=128,
+            b_nt=2,
+            sorted_expert_ids=torch.zeros(n // 16, dtype=torch.int32),
+            cumsum_tensor=torch.tensor([n, n], dtype=torch.int32),
+            NE=1,
+            D_HIDDEN=n,
+            D_INTER=n,
+            topk=1,
+            tile_m=16,
+            a_dtype="fp8",
+        )
+        ref = mxfp4_to_f32(w[0]) * e8m0_to_f32(s[0]).repeat_interleave(32, -1)
+        torch.testing.assert_close(out.float(), ref.T, rtol=0, atol=0)
+
+
+def test_mxfp4_input_checks():
+    """Reject invalid structural metadata before dispatch or capture."""
+    if get_gfx_runtime() != "gfx942":
+        return
+    import pytest
+
+    w = torch.zeros(2, 256, 128, dtype=torch.uint8)
+    s = torch.full((2, 256, 8), 121, dtype=torch.uint8)
+    w13, s13 = w.repeat(1, 2, 1), s.repeat(1, 2, 1)
+    args = [
+        shuffle_weight_a16w4(w13, 16, False),
+        shuffle_scale_a16w4(s13.flatten(0, 1), 2, False),
+        shuffle_weight_a16w4(w, 16, False),
+        shuffle_scale_a16w4(s.flatten(0, 1), 2, False),
+    ]
+    with pytest.raises(ValueError, match="preshuffled"):
+        prepare_mxfp4_moe(*args)
+    for idx, bad_layout, message in (
+        (0, shuffle_weight_a16w4(w13, 16, True), "GUGU"),
+        (1, shuffle_scale_a16w4(s13.flatten(0, 1), 2, True), "GUGU"),
+        (0, shuffle_weight_a16w4(w13, 32, False), "N16"),
+    ):
+        data = args.copy()
+        data[idx] = bad_layout
+        with pytest.raises(ValueError, match=message):
+            prepare_mxfp4_moe(*data, preshuffled=True)
+    with pytest.raises(ValueError, match="K32"):
+        prepare_mxfp4_moe(w13, s13.flatten(), w, s)
+    with pytest.raises(ValueError, match="uint8"):
+        prepare_mxfp4_moe(w13, s13, w.to(torch.int8), s)
+    with pytest.raises(ValueError, match="paired"):
+        prepare_mxfp4_moe(w, s, w, s)
+    p = prepare_mxfp4_moe(w13, s13, w, s)
+    x = torch.ones(2, 256, dtype=torch.bfloat16)
+    ids = torch.zeros(2, 1, dtype=torch.int32)
+    weights = torch.ones(2, 1, dtype=torch.float32)
+    with pytest.raises(TypeError, match="deterministic"):
+        flydsl_mxfp4_moe(x, p, ids, weights, deterministic=1)
+    with pytest.raises(ValueError, match="metadata"):
+        bad = p._replace(w2=p.w2._replace(ref=p.w2.ref.flatten()))
+        flydsl_mxfp4_moe(x, bad, ids, weights)
+    with pytest.raises(ValueError, match="int32"):
+        flydsl_mxfp4_moe(x, p, ids.long(), weights)
+    with pytest.raises(ValueError, match="contiguous"):
+        flydsl_mxfp4_moe(x.T.contiguous().T, p, ids, weights)
+    with pytest.raises(ValueError, match="flags"):
+        flydsl_mxfp4_moe(x, p, ids, weights, expert_mask=ids[0])
+    for limit in (0.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="limit"):
+            flydsl_mxfp4_moe(x, p, ids, weights, swiglu_limit=limit)
+
+
+def test_mxfp4_replay_mask():
+    """Reuse a graph after changing expert ownership and routing on the device."""
+    if get_gfx_runtime() != "gfx942":
+        return
+    gen = torch.Generator(device="cuda").manual_seed(7153)
+
+    def projection(n):
+        w = torch.randint(256, (2, n, 256), generator=gen, dtype=torch.uint8)
+        s = torch.randint(118, 122, (2, n, 16), generator=gen, dtype=torch.uint8)
+        return w, s
+
+    raw = (*projection(1024), *projection(512))
+    x = torch.randn(31, 512, generator=gen, dtype=dtypes.bf16)
+    ids = torch.tensor([[0, 2]], dtype=torch.int32).repeat(len(x), 1)
+    weights = torch.full(ids.shape, 0.5, dtype=torch.float32)
+    mask = torch.tensor([1, 0, 1, 0], dtype=torch.int32)
+    p = prepare_mxfp4_moe(*raw)
+
+    def run():
+        return flydsl_mxfp4_moe(x, p, ids, weights, expert_mask=mask)
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        with torch.cuda.graph(graph, stream=stream):
+            out = run()
+    torch.cuda.current_stream().wait_stream(stream)
+    local = ids // 2
+    for remote in (False, True):
+        mask.copy_(torch.tensor([0, 1, 0, 1] if remote else [1, 0, 1, 0]))
+        graph.replay()
+        if remote:
+            assert torch.count_nonzero(out) == 0
+        else:
+            ref = _routed_fp8_reference(x, local, weights, *raw)
+            _check_routed_fp8(out, ref)
+    ids.add_(1)
+    x.neg_()
+    graph.replay()
+    ref = _routed_fp8_reference(x, local, weights, *raw)
+    _check_routed_fp8(out, ref)
+    full = flydsl_mxfp4_moe(x, p, ids, weights, expert_mask=mask, deterministic=True)
+    single = flydsl_mxfp4_moe(
+        x[-1:], p, ids[-1:], weights[-1:], expert_mask=mask, deterministic=True
+    )
+    _check_routed_fp8(full, ref)
+    assert torch.equal(full[-1:].view(torch.int16), single.view(torch.int16))
+
+
+def test_mxfp4_single_token_slots():
+    """All top-6 subsets, including all-remote, on one captured graph."""
+    if get_gfx_runtime() != "gfx942":
+        return
+    gen = torch.Generator(device="cuda").manual_seed(297)
+
+    def projection(n, k):
+        w = torch.randint(256, (6, n, k // 2), generator=gen, dtype=torch.uint8)
+        s = torch.randint(115, 123, (6, n, k // 32), generator=gen, dtype=torch.uint8)
+        return w, s
+
+    raw = (*projection(4608, 5120), *projection(5120, 2304))
+    packed = prepare_mxfp4_moe(*raw)
+    x = torch.randn(64, 5120, generator=gen, dtype=dtypes.bf16)
+    slots = torch.arange(6)
+    live = ((torch.arange(64)[:, None] >> slots) & 1).bool()
+    local = (slots * 5 + 3) % 6
+    ids = torch.where(live, local + 378, slots).int()
+    weights = torch.randn(64, 6, generator=gen).softmax(-1)
+    mask = (torch.arange(384) >= 378).int()
+
+    def run(x, ids, weights):
+        return flydsl_mxfp4_moe(
+            x, packed, ids, weights, expert_mask=mask, deterministic=True
+        )
+
+    expected = run(x, ids, weights)
+    ref = _routed_fp8_reference(x, torch.where(live, local, -1), weights, *raw)
+    _check_routed_fp8(expected, ref)
+    buffers = [t[:1].clone() for t in (x, ids, weights)]
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run(*buffers)
+        with torch.cuda.graph(graph, stream=stream):
+            out = run(*buffers)
+    torch.cuda.current_stream().wait_stream(stream)
+    got = torch.empty_like(expected)
+    for i in reversed(range(64)):
+        for buf, source in zip(buffers, (x, ids, weights)):
+            buf[0].copy_(source[i])
+        graph.replay()
+        got[i].copy_(out[0])
+    assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+    assert torch.count_nonzero(got[0]) == 0
+
+
+def test_mxfp4_dynamic_blocks():
+    """Cross the 16-long-tile threshold on replay with only two local experts."""
+    if get_gfx_runtime() != "gfx942":
+        return
+    gen = torch.Generator(device="cuda").manual_seed(325)
+
+    def projection(n, k):
+        w = torch.randint(256, (2, n, k // 2), generator=gen, dtype=torch.uint8)
+        s = torch.randint(118, 122, (2, n, k // 32), generator=gen, dtype=torch.uint8)
+        return w, s
+
+    raw = (*projection(4608, 5120), *projection(5120, 2304))
+    # Replacing either signed zero by a nonzero FNUZ subnormal leaks
+    # the sum of the intermediate activations into these two outputs.
+    raw[2][:, 0].zero_()
+    raw[2][:, 1].fill_(0x88)
+    p = prepare_mxfp4_moe(*raw)
+
+    def standard(w, s):
+        return shuffle_weight_a16w4(w, 16, False), shuffle_scale_a16w4(
+            s.flatten(0, 1), len(w), False
+        )
+
+    other = prepare_mxfp4_moe(
+        *standard(*raw[:2]), *standard(*raw[2:]), preshuffled=True
+    )
+    for a, b in zip(p, other):
+        assert a.subnormals == b.subnormals
+        assert all(torch.equal(x, y) for x, y in zip(a[:3], b[:3]))
+    x = torch.randn(1025, 5120, generator=gen, dtype=dtypes.bf16)
+    ids = torch.tensor([[3, 7, 1, 2, 4, 5]], dtype=torch.int32).repeat(len(x), 1)
+    weights = torch.randn(ids.shape, generator=gen).softmax(-1)
+    mask = torch.zeros(384, dtype=torch.int32)
+    mask[3] = mask[383] = 1
+
+    # The first four tokens exercise W2's in-kernel quantization, the
+    # fifth crosses to a separate kernel. Include a zero activation.
+    ids[:3, 1] = 383
+    x[2].zero_()
+    local = torch.full_like(ids[:5], -1)
+    local[:, 0], local[:3, 1] = 0, 1
+    ref = _routed_fp8_reference(x[:5], local, weights[:5], *raw)
+    fixed = None
+    for m in (5, 4, 2, 1):
+        for deterministic in (False, True):
+            out = flydsl_mxfp4_moe(
+                x[:m],
+                p,
+                ids[:m],
+                weights[:m],
+                expert_mask=mask,
+                deterministic=deterministic,
+            )
+            _check_routed_fp8(out, ref[:m])
+            assert torch.count_nonzero(out[:, :2]) == 0
+            if deterministic:
+                if fixed is None:
+                    fixed = out.view(torch.int16)
+                else:
+                    assert torch.equal(fixed[:m], out.view(torch.int16))
+
+    # Use both halves of the last block around the compact -> mapped
+    # transition. The first local expert receives every token.
+    ids[3:49, 1] = 383
+    local = torch.full_like(ids[:705], -1)
+    local[:, 0], local[:49, 1] = 0, 1
+    ref = _routed_fp8_reference(x[:705], local, weights[:705], *raw)
+    for m in (704, 705):
+        out = flydsl_mxfp4_moe(x[:m], p, ids[:m], weights[:m], expert_mask=mask)
+        _check_routed_fp8(out, ref[:m])
+
+    def run():
+        return flydsl_mxfp4_moe(x, p, ids, weights, expert_mask=mask)
+
+    graph = torch.cuda.CUDAGraph()
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        with torch.cuda.graph(graph, stream=stream):
+            out = run()
+    torch.cuda.current_stream().wait_stream(stream)
+    for count in (32, 33, 0):
+        ids[:, 1] = 7
+        ids[:count, 1] = 383
+        graph.replay()
+        local = torch.full_like(ids, -1)
+        local[:, 0], local[:count, 1] = 0, 1
+        ref = _routed_fp8_reference(x, local, weights, *raw)
+        _check_routed_fp8(out, ref)
+        assert torch.count_nonzero(out[:, :2]) == 0
+    ids[:, 0] = 8
+    graph.replay()
+    assert torch.count_nonzero(out) == 0
+
+
+@benchmark()
+def benchmark_mxfp4_moe(token, model_dim, inter_dim, experts, topk, span):
+    """BF16 -> per-row FP8 -> clamped SwiGLU -> per-row FP8 -> BF16."""
+    if not 0 <= span <= 14:
+        raise ValueError("expected a row exponent span of 0 to 14")
+    gen = torch.Generator(device="cuda").manual_seed(326)
+
+    def projection(n, k):
+        w = torch.randint(256, (experts, n, k // 2), generator=gen, dtype=torch.uint8)
+        s = torch.randint(
+            max(121 - span, 118),
+            122,
+            (experts, n, k // 32),
+            generator=gen,
+            dtype=torch.uint8,
+        )
+        s[..., 0], s[..., 1] = 121 - span, 121
+        return w, s
+
+    raw = (*projection(2 * inter_dim, model_dim), *projection(model_dim, inter_dim))
+    x = torch.randn(token, model_dim, generator=gen, dtype=dtypes.bf16)
+    scores, ids = torch.randn(token, experts, generator=gen).topk(topk)
+    ids, weights = ids.int(), scores.softmax(-1)
+    p = prepare_mxfp4_moe(*raw)
+    ref = _routed_fp8_reference(x, ids, weights, *raw)
+    del raw
+    args = x, p, ids, weights
+    candidates = {
+        "atomic": flydsl_mxfp4_moe,
+        "fixed": functools.partial(flydsl_mxfp4_moe, deterministic=True),
+    }
+    flops = 6 * token * topk * model_dim * inter_dim
+    # Logical I/O, counting each selected expert's weights and metadata once.
+    nbytes = sum(t.nbytes for w in p for t in w[:3]) // experts * ids.unique().numel()
+    nbytes += 2 * x.nbytes + ids.nbytes + weights.nbytes
+    ret = {}
+    for name, fn in candidates.items():
+        _check_routed_fp8(fn(*args), ref)
+        out, us = run_perftest(fn, *args, working_set_bytes=nbytes)
+        ret[f"{name} us"] = us
+        ret[f"{name} TFLOPS"] = flops / us / 1e6
+        ret[f"{name} TB/s"] = nbytes / us / 1e6
+        ret[f"{name} err"] = _check_routed_fp8(out, ref)
+    return ret
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        formatter_class=argparse.RawTextHelpFormatter,
+        description="gfx942 a8w4 SiTUv2 through fused_moe or routed MXFP4 with clamped SwiGLU",
+    )
+    parser.add_argument(
+        "-d",
+        "--dtype",
+        type=dtypes.str2Dtype,
+        nargs="*",
+        default=[dtypes.bf16],
+        help="activation / output dtype",
+    )
+    parser.add_argument(
+        "-t",
+        "--token",
+        type=int,
+        nargs="*",
+        # 512 is the largest M with a FlyDSL row; from 1024 the asm 1-stage rows take
+        # over (test_moe_mxfp4fp8_gfx942_asm.py)
+        default=[1, 2, 16, 128, 512],
+        help="number of tokens",
+    )
+    parser.add_argument(
+        "-dim",
+        "--dim",
+        type=dtypes.str2tuple,
+        nargs="*",
+        default=None,
+        help="model_dim,inter_dim (default 5120,2304 for --mxfp4 or Kimi-K3 TP6 and TP8)",
+    )
+    parser.add_argument(
+        "--mxfp4",
+        action="store_true",
+        help="run the routed BF16 to BF16 MXFP4 benchmark",
+    )
+    parser.add_argument(
+        "--experts", type=int, default=384, help="expert count for --mxfp4"
+    )
+    parser.add_argument(
+        "--topk", type=int, default=6, help="experts per token for --mxfp4"
+    )
+    parser.add_argument(
+        "--span",
+        type=int,
+        default=7,
+        choices=range(15),
+        help="E8M0 row span for --mxfp4",
+    )
+    args = parser.parse_args()
+    if args.dim is None:
+        args.dim = [(5120, 2304)] if args.mxfp4 else [(3584, 512), (3584, 384)]
+    if args.mxfp4 and (
+        args.dtype != [dtypes.bf16] or not 0 < args.topk <= min(255, args.experts)
+    ):
+        parser.error("--mxfp4 requires BF16 and 1 <= topk <= min(255, experts)")
+    return args
+
+
 def main():
     if get_gfx_runtime() not in SUPPORTED_GFX:
         aiter.logger.warning(
             "a8w4 gfx942 MoE unsupported on %s; skipping", get_gfx_runtime()
+        )
+        return
+    args = parse_args()
+    if args.mxfp4:
+        test_mxfp4_exponent_range()
+        test_mxfp4_replay_mask()
+        test_mxfp4_dynamic_blocks()
+        test_mxfp4_single_token_slots()
+        rows = [
+            benchmark_mxfp4_moe(token, h, i, args.experts, args.topk, args.span)
+            for (h, i), token in itertools.product(args.dim, args.token)
+        ]
+        aiter.logger.info(
+            "MXFP4 routed MoE\n%s", pd.DataFrame(rows).to_markdown(index=False)
         )
         return
     # Every gfx942, MI300X CI runners included: the numerics of every stage-1 kernel
@@ -564,38 +1070,6 @@ def main():
             torch.cuda.get_device_name(),
         )
         return
-
-    parser = argparse.ArgumentParser(
-        formatter_class=argparse.RawTextHelpFormatter,
-        description="gfx942 a8w4 SiTUv2 MoE (Kimi-K3 shapes) through fused_moe",
-    )
-    parser.add_argument(
-        "-d",
-        "--dtype",
-        type=dtypes.str2Dtype,
-        nargs="*",
-        default=[dtypes.bf16],
-        help="activation / output dtype",
-    )
-    parser.add_argument(
-        "-t",
-        "--token",
-        type=int,
-        nargs="*",
-        # 512 is the largest M with a FlyDSL row; from 1024 the asm 1-stage rows take
-        # over (test_moe_mxfp4fp8_gfx942_asm.py)
-        default=[1, 2, 16, 128, 512],
-        help="number of tokens",
-    )
-    parser.add_argument(
-        "-dim",
-        "--dim",
-        type=dtypes.str2tuple,
-        nargs="*",
-        default=[(3584, 512), (3584, 384)],
-        help="model_dim,inter_dim (Kimi-K3 latent MoE; inter 512 = TP6, 384 = TP8)",
-    )
-    args = parser.parse_args()
 
     for dtype in args.dtype:
         df = [
