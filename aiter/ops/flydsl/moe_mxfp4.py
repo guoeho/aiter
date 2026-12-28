@@ -258,11 +258,14 @@ def _sorted_block(routes, ne, h, i, e):
         return 16
     # Amortize padding over more rows per expert. Retain BM32 for
     # narrow output tiles and for 4096-aligned hidden dimensions.
-    if e >= 128 and 512 <= i <= h and h >= 1024 and h % 4096:
-        if i < 2048 and routes >= 128 * ne:
+    if 512 <= i <= h and h >= 1024 and h % 4096:
+        if e >= 128 and i in (2048, 3072) and routes >= 64 * ne:
             return 64
-        if i in (2048, 3072) and routes >= 64 * ne:
-            return 64
+        if routes >= 128 * ne:
+            if e >= 128 and i < 2048:
+                return 64
+            if e >= 16 and i in (2048, 2304, 3072):
+                return 64
     if routes >= 256 * ne and h >= 1024 and _wide_experts(h, i, e):
         return 64
     return 32
